@@ -26,6 +26,7 @@ Choose the path that matches what you want to accomplish today.
 
 | I want to… | Start with | You will leave with… |
 | --- | --- | --- |
+| See the exact tools I currently use | [My AI toolset](#my-ai-toolset) | A practical end-to-end stack |
 | Follow smart practitioners | [People and channels](#people-and-channels) | A focused learning feed |
 | Make agents work consistently | [Agent skills](#agent-skills) | A reusable workflow |
 | Turn a tutorial into a system | [Transcript to skill](#transcript-to-skill) | Your own `SKILL.md` |
@@ -36,11 +37,49 @@ Choose the path that matches what you want to accomplish today.
 
 ## What You Will Learn
 
+- **My AI toolset:** The tools I currently use for design, coding, App Store research, and release automation
 - **People to follow:** Creators who share practical AI and agent workflows
 - **Agent skills:** Reusable instructions that shape how an agent handles specialized work
 - **Model routing:** Choosing the right model and instruction file for each type of task
 - **Learning loops:** Improving results by repeatedly observing, correcting, and rerunning
 - **`DESIGN.md`:** Giving AI-built products a consistent visual language
+
+<a id="my-ai-toolset"></a>
+
+## My AI Toolset — As of July 19, 2026 🧰
+
+<sub>Last updated: July 19, 2026 at 7:33 PM ET. This is a snapshot of my personal setup—not a permanent pricing guide or a claim that everyone needs the same stack.</sub>
+
+I use a small set of tools with clearly separated responsibilities. The goal is not to make every tool do everything. I route each part of the product workflow to the tool that gives me the strongest result with the least unnecessary usage.
+
+> [!NOTE]
+> **MCP** stands for **Model Context Protocol**. An MCP server lets an AI agent query a service or resource directly instead of relying on repeated manual searching and copy-and-paste.
+
+| Tool | My current access | How I use it | Role in the workflow |
+| --- | --- | --- | --- |
+| [Codex](https://openai.com/codex/) | **20× plan** | My primary coding environment for implementation, debugging, refactoring, testing, code review, and repository workflows | Turns specifications and approved designs into working software |
+| [Claude](https://claude.ai/) | **$20 plan** | Mainly for design thinking, interface direction, visual critique, design prompts, and creating or refining `DESIGN.md` files | Helps define what should be built and how it should feel before implementation |
+| [Mobbin MCP](https://mobbin.com/mcp) | MCP access through Mobbin | Searches real shipped product screens and flows for onboarding, paywalls, settings, navigation, permissions, and other UI patterns | Grounds design work in proven product patterns instead of generic AI layouts |
+| [Astro ASO + MCP](https://tryastro.app/docs/mcp/) | Astro with its MCP integration | App Store keyword research, competitor discovery, popularity and difficulty analysis, ranking research, and metadata planning | Helps decide how an app should be positioned and discovered in the App Store |
+| [App Store Connect CLI (`asc`)](https://github.com/rorkai/App-Store-Connect-CLI) | Open-source command-line tool | Automates App Store Connect work such as metadata, builds, TestFlight, screenshots, release preparation, and submission workflows | Reduces repetitive manual release work and makes App Store publishing more reproducible |
+
+### How the tools work together
+
+```text
+Mobbin MCP → Claude → Codex → Astro MCP → App Store Connect CLI → Publish and learn
+```
+
+1. **Research design patterns with Mobbin MCP.** I look for strong examples from products that have already solved a similar user-flow problem.
+2. **Shape the design with Claude.** I use those references to produce an original direction, screen requirements, design critiques, and a reusable `DESIGN.md`.
+3. **Build and verify with Codex.** Codex handles the implementation, tests, debugging, reviews, repository changes, and iteration against the approved design.
+4. **Research positioning with Astro MCP.** I investigate competitors, keywords, popularity, difficulty, rankings, and localization opportunities before finalizing App Store metadata.
+5. **Ship with App Store Connect CLI.** I use `asc` to automate metadata and release operations rather than repeating every action manually in App Store Connect.
+6. **Document what worked.** I share the workflow, failures, and improvements so the next project starts with a better system.
+
+> [!TIP]
+> **See the workflow in practice:** [Building Goli in a week: how AI workflows actually changed how I build](https://www.linkedin.com/posts/kaisdewani_ai-buildinpublic-ios-ugcPost-7449791130717614080-sskN/?utm_source=share&utm_medium=member_android&rcm=ACoAACfLdeYBZ9F1p2I3FfasSV4z-WCdwvlkvhg) — my LinkedIn write-up about using AI workflows while building an iOS app.
+
+---
 
 ## The Learning Loop
 
@@ -55,6 +94,8 @@ This is not meant to be read as a glossary. Follow the sequence below and apply 
 | 5 | **Document** | Capture design decisions, domain language, quality gates, and lessons for future sessions. |
 
 ## Table of Contents
+
+- [My AI Toolset — Current Stack](#my-ai-toolset)
 
 1. [People and Channels to Follow](#people-and-channels)
 2. [Agent Skills: Reusable Ways of Working](#agent-skills)
@@ -536,6 +577,12 @@ Return the state machine, inputs, outputs, stop conditions, verification gates, 
 
 | Resource | Type | Link |
 | --- | --- | --- |
+| Codex | Coding agent | [Official site](https://openai.com/codex/) |
+| Claude | Design and AI assistant | [Claude](https://claude.ai/) |
+| Mobbin MCP | Product-design research MCP | [MCP page](https://mobbin.com/mcp) |
+| Astro ASO MCP | App Store research MCP | [Documentation](https://tryastro.app/docs/mcp/) |
+| App Store Connect CLI (`asc`) | App Store release automation | [GitHub](https://github.com/rorkai/App-Store-Connect-CLI) |
+| Building Goli in a week | My AI workflow case study | [LinkedIn](https://www.linkedin.com/posts/kaisdewani_ai-buildinpublic-ios-ugcPost-7449791130717614080-sskN/?utm_source=share&utm_medium=member_android&rcm=ACoAACfLdeYBZ9F1p2I3FfasSV4z-WCdwvlkvhg) |
 | Theo — t3.gg | Creator and learning | [YouTube](https://www.youtube.com/@t3dotgg/videos) |
 | Ben Davis | Creator and learning | [YouTube](https://www.youtube.com/@bmdavis419) |
 | Superpowers by obra | Skill repository | [GitHub](https://github.com/obra/superpowers) |
@@ -552,6 +599,7 @@ Return the state machine, inputs, outputs, stop conditions, verification gates, 
 
 ## Responsible Use 🛡️
 
+- The toolset above is a dated personal snapshot. Plans, prices, usage multipliers, MCP availability, and product capabilities can change quickly.
 - Model capabilities, product names, prices, and limits can change quickly. Revalidate routing rules periodically.
 - Respect creator copyright and platform terms when using transcripts. Use transcripts for analysis and transformation, not wholesale republication.
 - Third-party transcript tools and alternate social viewers are not official services. Do not enter sensitive credentials unless you trust the provider.
