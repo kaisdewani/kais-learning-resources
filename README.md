@@ -10,7 +10,7 @@
     <a href="#four-week-plan"><img src="https://img.shields.io/badge/beginner-friendly-059669?style=for-the-badge" alt="Beginner friendly"></a>
     <a href="#resource-directory"><img src="https://img.shields.io/badge/living-resource-EA580C?style=for-the-badge" alt="Living resource"></a>
   </p>
-  <sub>Observe → Standardize → Route → Loop → Document</sub>
+  <sub>👀 Observe → 🧩 Standardize → 🧭 Route → 🔁 Loop → 📝 Document</sub>
 </div>
 
 ---
@@ -241,6 +241,15 @@ Modern model families are increasingly specialized. One model may be better at p
 > [!IMPORTANT]
 > Model names and capabilities change. If your tools expose labels such as Fable/Sonnet or Sol/Luna/Terra, document what each tier is actually good at in your workflow. Re-test after major model updates instead of assuming an old routing table is still correct.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://media.giphy.com/media/l0Iy9iqThC2ueLTkA/giphy_s.gif">
+    <img src="https://media.giphy.com/media/l0Iy9iqThC2ueLTkA/giphy-downsized.gif" width="420" alt="Silicon Valley Not Hotdog classifier result">
+  </picture>
+  <br>
+  <sub>Classification is easy until it isn’t. 🌭</sub>
+</p>
+
 ### A practical instruction-file workflow
 
 1. **Capture the current setup.** Take a screenshot or copy the model descriptions, usage limits, available modes, and existing instruction file.
@@ -279,6 +288,15 @@ Modern model families are increasingly specialized. One model may be better at p
 ## 5. Learning Loops and the Ralph Mindset 🔁
 
 Think less about one perfect prompt and more about a system that repeatedly performs, checks, and improves work.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://media.giphy.com/media/NAM3EJ5MPNMrAhKYo6/giphy_s.gif">
+    <img src="https://media.giphy.com/media/NAM3EJ5MPNMrAhKYo6/giphy-downsized.gif" width="420" alt="Severance employees working at retro computer terminals">
+  </picture>
+  <br>
+  <sub>The work is mysterious and important. 💾</sub>
+</p>
 
 ### Resources
 
