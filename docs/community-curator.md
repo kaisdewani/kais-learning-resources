@@ -34,9 +34,12 @@ python3 .codex/run_curator.py configure-telegram
 python3 .codex/run_curator.py install-listener
 python3 .codex/run_curator.py doctor --require-activation
 python3 .codex/run_curator.py test-telegram
+python3 .codex/run_curator.py simulate-e2e
 ```
 
 `configure-telegram` asks macOS Keychain to prompt for the BotFather token without placing it in command arguments or repository files. Send `/start` to the bot in a private chat when prompted. That exact Telegram user and chat become the only authorized approval identity.
+
+`simulate-e2e` sends a production-shaped accepted issue with both review summaries, proposed README placement, attribution, and test-only approval buttons. It runs the same deterministic review gates and single-use callback checks, but its `simulation` source type is hard-blocked from every GitHub operation. The message and its final status both state that no issue, PR, branch, or merge was changed.
 
 After the doctor passes, create the project-scoped Codex scheduled task with:
 

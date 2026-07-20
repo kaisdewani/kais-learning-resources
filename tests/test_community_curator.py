@@ -518,6 +518,32 @@ class ReviewContractTests(unittest.TestCase):
 <b>Recommendation:</b> Approve and squash-merge PR #44"""
         self.assertEqual(message, expected)
 
+    def test_simulation_passes_both_review_gates(self) -> None:
+        review_item, factual_review, editorial_review = curator.simulation_review()
+        curator.validate_factual(factual_review, review_item)
+        curator.validate_editorial(editorial_review, review_item)
+        override, signals = curator.deterministic_review_override(
+            review_item, factual_review
+        )
+        self.assertIsNone(override)
+        self.assertEqual(signals, [])
+        self.assertEqual(
+            curator.reconcile(factual_review, editorial_review), "recommended"
+        )
+
+    def test_simulation_telegram_preview_is_explicitly_non_mutating(self) -> None:
+        review_item, factual_review, editorial_review = curator.simulation_review()
+        message = curator.render_telegram_message(
+            review_item,
+            factual_review,
+            editorial_review,
+            "recommended",
+            pr_number=900001,
+        )
+        self.assertIn("END-TO-END TEST MODE", message)
+        self.assertIn("No GitHub issue, PR, branch, or merge can be changed", message)
+        self.assertIn("via Simulated issue #900001", message)
+
 
 class FinalizeFlowTests(unittest.TestCase):
     @staticmethod
@@ -835,6 +861,76 @@ class StateAndCallbackTests(unittest.TestCase):
         )
         self.assertIn("Authorized callback test passed", telegram.edits[0][2])
         self.assertIsNotNone(self.store.callback(nonce)["used_at"])
+
+    def test_authorized_simulated_approval_never_reaches_github(self) -> None:
+        class FakeTelegram:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object]]] = []
+                self.edits: list[tuple[int, int, str]] = []
+
+            def call(self, method: str, payload: dict[str, object]) -> None:
+                self.calls.append((method, payload))
+
+            def edit_message(
+                self,
+                chat_id: int,
+                message_id: int,
+                text: str,
+                keyboard: object = None,
+            ) -> None:
+                self.edits.append((chat_id, message_id, text))
+
+        class FakeGitHub:
+            def __getattribute__(self, name: str) -> object:
+                if name.startswith("__"):
+                    return super().__getattribute__(name)
+                raise AssertionError(f"GitHub must not be called: {name}")
+
+        review_item, factual_review, editorial_review = curator.simulation_review()
+        self.store.lease(review_item)
+        self.store.complete(
+            review_item,
+            status="recommended",
+            factual=factual_review,
+            editorial=editorial_review,
+            pr_number=900001,
+            pr_head_sha="simulation-reviewed-sha",
+            telegram_message_id=7,
+        )
+        keyboard, nonces = curator.make_simulation_keyboard(
+            self.store,
+            review_item,
+            pr_number=900001,
+            pr_head_sha="simulation-reviewed-sha",
+        )
+        self.assertEqual(
+            [button["text"] for row in keyboard for button in row],
+            ["Approve & Merge (Test)", "Recheck (Test)", "Dismiss (Test)"],
+        )
+        callback = {
+            "id": "query",
+            "from": {"id": 222},
+            "message": {
+                "message_id": 7,
+                "chat": {"id": 111},
+                "text": "Simulation",
+            },
+            "data": f"simulate_approve:{nonces[0]}",
+        }
+        telegram = FakeTelegram()
+        curator.handle_callback(
+            telegram,
+            self.store,
+            FakeGitHub(),
+            callback,
+            authorized_chat=111,
+            authorized_user=222,
+        )
+        self.assertIn("approval simulation passed", telegram.edits[0][2])
+        self.assertEqual(
+            self.store.config_get("last_simulation_result"), "simulate_approve"
+        )
+        self.assertIsNotNone(self.store.callback(nonces[0])["used_at"])
 
 
 class MergeGuardTests(unittest.TestCase):

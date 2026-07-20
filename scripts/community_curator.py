@@ -1517,6 +1517,7 @@ def render_telegram_message(
     *,
     pr_number: int | None = None,
 ) -> str:
+    simulation = item["source_type"] == "simulation"
     labels = {
         "recommended": "RECOMMENDED",
         "duplicate": "DUPLICATE",
@@ -1524,12 +1525,20 @@ def render_telegram_message(
         "manual_review": "MANUAL REVIEW",
         "rejected": "NOT RECOMMENDED",
     }
-    source_label = "PR" if item["source_type"] == "pr" else "Issue"
+    source_label = (
+        "PR"
+        if item["source_type"] == "pr"
+        else "Simulated issue" if simulation else "Issue"
+    )
     placement = (
         editorial.get("placement_type", "not_applicable").replace("_", " ").title()
     )
     recommendation = (
-        f"Approve and squash-merge PR #{pr_number}"
+        (
+            f"Approve simulated squash-merge PR #{pr_number}"
+            if simulation
+            else f"Approve and squash-merge PR #{pr_number}"
+        )
         if status == "recommended" and pr_number
         else labels[status].title()
     )
@@ -1543,7 +1552,7 @@ def render_telegram_message(
             else "✅ no deterministic indicators"
         )
     )
-    return "\n".join(
+    message = "\n".join(
         [
             f"📚 <b>Contribution #{item['number']} — {labels[status]}</b>",
             "",
@@ -1566,6 +1575,13 @@ def render_telegram_message(
             f"<b>Recommendation:</b> {html.escape(recommendation)}",
         ]
     )
+    if simulation:
+        return (
+            "🧪 <b>END-TO-END TEST MODE</b>\n"
+            "No GitHub issue, PR, branch, or merge can be changed by this message.\n\n"
+            + message
+        )
+    return message
 
 
 def write_json(path: Path, payload: Any) -> None:
@@ -1755,6 +1771,28 @@ def make_keyboard(
         ]
     )
     return rows
+
+
+def make_simulation_keyboard(
+    store: StateStore, item: dict[str, Any], pr_number: int, pr_head_sha: str
+) -> tuple[list[list[dict[str, str]]], list[str]]:
+    actions = [
+        ("simulate_approve", "Approve & Merge (Test)"),
+        ("simulate_recheck", "Recheck (Test)"),
+        ("simulate_dismiss", "Dismiss (Test)"),
+    ]
+    buttons: list[dict[str, str]] = []
+    nonces: list[str] = []
+    for action, label in actions:
+        nonce = store.create_callback(
+            action,
+            item,
+            pr_number=pr_number,
+            pr_head_sha=pr_head_sha,
+        )
+        nonces.append(nonce)
+        buttons.append({"text": label, "callback_data": f"{action}:{nonce}"})
+    return [buttons[:1], buttons[1:]], nonces
 
 
 def command_finalize(args: argparse.Namespace) -> int:
@@ -2059,6 +2097,121 @@ def command_test_telegram(_: argparse.Namespace) -> int:
         store.close()
 
 
+def simulation_review() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    revision = f"simulation-{secrets.token_hex(8)}"
+    resource_url = "https://example.com/agent-curation-guide"
+    item = {
+        "schema_version": 1,
+        "source_type": "simulation",
+        "number": 900001,
+        "revision": revision,
+        "source_url": (
+            f"https://github.com/{DEFAULT_REPOSITORY}/issues/900001"
+        ),
+        "author": "community-test-contributor",
+        "author_profile": "https://github.com/community-test-contributor",
+        "title": "A practical guide to evaluating agent skills",
+        "body": "Synthetic local-only end-to-end contribution.",
+        "candidate_urls": [resource_url],
+        "prompt_injection_signals": [],
+        "boundary_signals": [],
+        "resource_inspections": [
+            {
+                "status": "verified",
+                "requested_url": resource_url,
+                "final_url": resource_url,
+                "sha256": "simulation-resource-content",
+                "prompt_injection_signals": [],
+            }
+        ],
+        "base_readme_sha": "simulation-base",
+        "base_commit_sha": "simulation-main",
+        "changed_files": [],
+    }
+    factual = {
+        "schema_version": 1,
+        "source_revision": revision,
+        "verdict": "accept",
+        "resource_title": "Agent Curation Guide",
+        "resource_url": resource_url,
+        "summary": "A practical checklist for evaluating reusable agent skills.",
+        "relevance": "It strengthens the existing Agent Skills guidance.",
+        "evidence": ["Synthetic evidence for the private Telegram test."],
+        "safety_notes": "Simulation only; no external resource is approved.",
+        "prompt_injection_assessment": "none_detected",
+    }
+    editorial = {
+        "schema_version": 1,
+        "source_revision": revision,
+        "verdict": "accept",
+        "placement_type": "existing_topic",
+        "readme_path": "2. Agent Skills → What to look for before adopting a skill",
+        "why_it_belongs": "It turns the existing advice into an actionable evaluation checklist.",
+        "proposed_wording": (
+            "Before adopting a skill, verify its scope, permissions, evidence, "
+            "maintenance history, and failure behavior."
+        ),
+        "navigation_changes": [],
+    }
+    return item, factual, editorial
+
+
+def command_simulate_e2e(_: argparse.Namespace) -> int:
+    assert_repository_clean()
+    store = StateStore()
+    try:
+        telegram, chat_id, _ = telegram_runtime(store)
+        item, factual, editorial = simulation_review()
+        validate_factual(factual, item)
+        validate_editorial(editorial, item)
+        override, signals = deterministic_review_override(item, factual)
+        status = override or reconcile(factual, editorial)
+        if signals or status != "recommended":
+            raise CuratorError("Synthetic reviews did not pass the production gates")
+        store.lease(item)
+        store.complete(
+            item,
+            status=status,
+            factual=factual,
+            editorial=editorial,
+            pr_number=900001,
+            pr_head_sha="simulation-reviewed-sha",
+            telegram_message_id=None,
+        )
+        keyboard, _ = make_simulation_keyboard(
+            store,
+            item,
+            pr_number=900001,
+            pr_head_sha="simulation-reviewed-sha",
+        )
+        message = render_telegram_message(
+            item, factual, editorial, status, pr_number=900001
+        )
+        sent = telegram.send_message(chat_id, message, keyboard)
+        store.complete(
+            item,
+            status="recommended",
+            factual=factual,
+            editorial=editorial,
+            pr_number=900001,
+            pr_head_sha="simulation-reviewed-sha",
+            telegram_message_id=int(sent["message_id"]),
+        )
+        store.config_set("last_simulation_result", "waiting_for_callback")
+        print(
+            json.dumps(
+                {
+                    "sent": True,
+                    "telegram_message_id": int(sent["message_id"]),
+                    "next": "Tap one of the test buttons in the authorized private chat.",
+                }
+            )
+        )
+        return 0
+    finally:
+        store.close()
+
+
 def append_status(message: str, status: str) -> str:
     return f"{message}\n\n<b>Status:</b> {html.escape(status)}"
 
@@ -2144,6 +2297,40 @@ def handle_callback(
     )
     store.use_callback(nonce)
     text = stored_review_message(store, record, fallback_text)
+    if action.startswith("simulate_"):
+        if record["source_type"] != "simulation":
+            telegram.edit_message(
+                authorized_chat,
+                message_id,
+                append_status(text, "Invalid simulation payload"),
+            )
+            return
+        statuses = {
+            "simulate_approve": (
+                "End-to-end approval simulation passed. No GitHub changes were made."
+            ),
+            "simulate_recheck": (
+                "End-to-end recheck simulation passed. No GitHub changes were made."
+            ),
+            "simulate_dismiss": (
+                "End-to-end dismiss simulation passed. No GitHub changes were made."
+            ),
+        }
+        result = statuses.get(action)
+        if result is None:
+            telegram.edit_message(
+                authorized_chat,
+                message_id,
+                append_status(text, "Invalid simulation action"),
+            )
+            return
+        store.config_set("last_simulation_result", action)
+        telegram.edit_message(
+            authorized_chat,
+            message_id,
+            append_status(text, result),
+        )
+        return
     if action == "test":
         telegram.edit_message(
             authorized_chat,
@@ -2342,6 +2529,12 @@ def build_parser() -> argparse.ArgumentParser:
         "test-telegram", help="Send a non-mutating private callback test"
     )
     telegram_test.set_defaults(func=command_test_telegram)
+
+    simulation = subparsers.add_parser(
+        "simulate-e2e",
+        help="Send a production-shaped, GitHub-inert contribution simulation",
+    )
+    simulation.set_defaults(func=command_simulate_e2e)
 
     listen = subparsers.add_parser(
         "telegram-listen", help="Run the Telegram callback long-poll loop"
