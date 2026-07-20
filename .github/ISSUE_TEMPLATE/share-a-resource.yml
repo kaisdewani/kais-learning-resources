@@ -1,0 +1,48 @@
+name: Share a learning resource
+description: Suggest a resource that can enrich the existing learning guide.
+title: "[Resource]: "
+labels:
+  - documentation
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing. Every submission is checked twice for factual quality and editorial fit before it can be woven into the README.
+  - type: input
+    id: resource_url
+    attributes:
+      label: Resource URL
+      description: Link directly to the public article, video, repository, tool, or documentation.
+      placeholder: https://example.com/resource
+    validations:
+      required: true
+  - type: input
+    id: resource_title
+    attributes:
+      label: Resource title
+      placeholder: The title shown by the original publisher
+    validations:
+      required: true
+  - type: textarea
+    id: value
+    attributes:
+      label: What does it teach?
+      description: Summarize the durable idea or workflow a reader will gain.
+    validations:
+      required: true
+  - type: textarea
+    id: fit
+    attributes:
+      label: Where could it strengthen the guide?
+      description: Name an existing topic when possible. A genuinely new topic can become a first-class section.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Submission checks
+      options:
+        - label: I checked the README and existing issues for the same resource.
+          required: true
+        - label: This is a public resource and does not require private credentials or proprietary access.
+          required: true
