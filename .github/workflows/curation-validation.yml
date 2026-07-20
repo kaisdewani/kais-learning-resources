@@ -5,6 +5,11 @@ on:
     paths:
       - README.md
       - scripts/community_curator.py
+      - .codex/run_curator.py
+      - .codex/community-curator.sha256
+      - .codex/community-curator.md
+      - .codex/rules/**
+      - docs/community-curator.md
       - tests/**
       - .github/workflows/curation-validation.yml
   workflow_dispatch:
@@ -31,6 +36,6 @@ jobs:
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: |
           git show "origin/${BASE_REF}:README.md" > "${RUNNER_TEMP}/base-readme.md"
-          python3 scripts/community_curator.py validate-readme \
+          python3 .codex/run_curator.py validate-readme \
             --base "${RUNNER_TEMP}/base-readme.md" \
             --candidate README.md

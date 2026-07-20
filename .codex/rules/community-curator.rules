@@ -1,15 +1,15 @@
 # The unattended task may call only the two bounded curator entry points.
 prefix_rule(
-    pattern = ["python3", "scripts/community_curator.py", ["next", "finalize"]],
+    pattern = ["python3", ".codex/run_curator.py", ["next", "finalize"]],
     decision = "allow",
     justification = "The curator helper validates all GitHub and Telegram mutations.",
     match = [
-        "python3 scripts/community_curator.py next",
-        "python3 scripts/community_curator.py finalize --item .curation/work/issue-1/item.json --base-readme .curation/work/issue-1/base_readme.md --candidate-readme .curation/work/issue-1/candidate_readme.md --factual .curation/work/issue-1/factual_review.json --editorial .curation/work/issue-1/editorial_review.json",
+        "python3 .codex/run_curator.py next",
+        "python3 .codex/run_curator.py finalize --item .curation/work/issue-1/item.json --base-readme .curation/work/issue-1/base_readme.md --candidate-readme .curation/work/issue-1/candidate_readme.md --factual .curation/work/issue-1/factual_review.json --editorial .curation/work/issue-1/editorial_review.json",
     ],
     not_match = [
-        "python3 scripts/community_curator.py configure-telegram",
-        "python3 scripts/community_curator.py install-listener",
-        "python3 scripts/community_curator.py telegram-listen",
+        "python3 .codex/run_curator.py configure-telegram",
+        "python3 .codex/run_curator.py install-listener",
+        "python3 .codex/run_curator.py telegram-listen",
     ],
 )

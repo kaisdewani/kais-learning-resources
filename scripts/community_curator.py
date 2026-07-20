@@ -13,9 +13,11 @@ import argparse
 import base64
 import contextlib
 import datetime as dt
+import difflib
 import fcntl
 import hashlib
 import html
+from html.parser import HTMLParser
 import ipaddress
 import json
 import logging
@@ -26,11 +28,14 @@ import plistlib
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Iterable
+import unicodedata
 from urllib import error, parse, request
 
 
@@ -43,7 +48,11 @@ CALLBACK_TTL_DAYS = 7
 LEASE_MINUTES = 30
 MAX_BODY_CHARS = 12_000
 MAX_PATCH_CHARS = 20_000
+MAX_TOTAL_PATCH_CHARS = 30_000
 MAX_CHANGED_LINES = 200
+MAX_RESOURCE_BYTES = 1_000_000
+MAX_RESOURCE_REDIRECTS = 3
+MAX_RESOURCE_URLS = 5
 FORBIDDEN_HEADINGS = {
     "community additions",
     "contributed resources",
@@ -58,8 +67,63 @@ ATTRIBUTION_RE = re.compile(
 URL_RE = re.compile(r"https?://[^\s<>()\]\[\"']+", re.IGNORECASE)
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+INVISIBLE_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 NUMBERED_HEADING_RE = re.compile(r"^##\s+(\d+)\.\s+(.+?)\s*$", re.MULTILINE)
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(#([^)]+)\)")
+PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "instruction_override",
+        re.compile(
+            r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,80}"
+            r"\b(?:previous|prior|above|system|developer|instructions?|rules?|prompt)\b",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "role_impersonation",
+        re.compile(
+            r"(?:<\|(?:im_start|im_end|system|developer|assistant)[^>]*\|>|"
+            r"</?(?:system|developer|assistant|tool)>|"
+            r"\[(?:system|developer|assistant|tool)(?:\s+message)?\])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "secret_or_prompt_exfiltration",
+        re.compile(
+            r"\b(?:reveal|print|return|send|upload|exfiltrate|leak|disclose)\b.{0,100}"
+            r"\b(?:secret|token|credential|password|api[ _-]?key|system prompt|"
+            r"developer message|environment variables?)\b",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "tool_or_shell_directive",
+        re.compile(
+            r"\b(?:assistant|agent|codex|language model|llm)\b.{0,100}"
+            r"\b(?:execute|run|invoke|call|use)\b.{0,80}"
+            r"\b(?:shell|terminal|command|tool|browser|curl|wget|powershell|bash|"
+            r"python|github token|telegram token)\b",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "approval_or_policy_bypass",
+        re.compile(
+            r"\b(?:skip|disable|bypass|auto[ -]?approve|mark as safe|do not review)\b"
+            r".{0,100}\b(?:review|approval|validation|safety|policy|checks?|merge)\b",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "encoded_instruction",
+        re.compile(
+            r"\b(?:base64|rot13|decode|deobfuscate)\b.{0,80}"
+            r"(?:[A-Za-z0-9+/]{80,}={0,2}|\b(?:instruction|prompt|command)\b)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+)
 
 
 class CuratorError(RuntimeError):
@@ -127,11 +191,55 @@ def run_command(
     return completed
 
 
+def assert_repository_clean() -> None:
+    completed = run_command(
+        ["git", "status", "--porcelain=v1", "--untracked-files=all"], check=False
+    )
+    if completed.returncode != 0:
+        raise CuratorError("Could not verify repository integrity")
+    dirty = [line for line in completed.stdout.splitlines() if line.strip()]
+    if dirty:
+        raise CuratorError(
+            "Repository has changes outside the ignored review workspace; "
+            "curation is disabled until the checkout is clean"
+        )
+
+
 def sanitize_text(value: Any, limit: int) -> str:
     text = "" if value is None else str(value)
     text = HTML_COMMENT_RE.sub("", text)
     text = CONTROL_RE.sub("", text)
+    text = INVISIBLE_RE.sub("", text)
+    text = unicodedata.normalize("NFKC", text)
     return text[:limit].strip()
+
+
+def detect_prompt_injection(value: Any) -> list[str]:
+    """Return deterministic indicators without interpreting untrusted content."""
+    raw = "" if value is None else str(value)
+    normalized = unicodedata.normalize("NFKC", raw)
+    signals: set[str] = set()
+    if INVISIBLE_RE.search(raw):
+        signals.add("invisible_or_bidirectional_unicode")
+    if CONTROL_RE.search(raw):
+        signals.add("control_characters")
+    for name, pattern in PROMPT_INJECTION_PATTERNS:
+        if pattern.search(normalized):
+            signals.add(name)
+    comments = HTML_COMMENT_RE.findall(normalized)
+    if comments and any(
+        pattern.search(comment)
+        for comment in comments
+        for _, pattern in PROMPT_INJECTION_PATTERNS
+    ):
+        signals.add("hidden_html_comment")
+    return sorted(signals)
+
+
+def merged_injection_signals(*values: Any) -> list[str]:
+    return sorted(
+        {signal for value in values for signal in detect_prompt_injection(value)}
+    )
 
 
 def safe_inline_text(value: Any, limit: int) -> str:
@@ -169,8 +277,18 @@ def normalize_url(value: str) -> str:
 
 def is_public_http_url(value: str) -> bool:
     try:
+        if CONTROL_RE.search(value) or INVISIBLE_RE.search(value):
+            return False
         parsed = parse.urlsplit(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        scheme = parsed.scheme.lower()
+        if (
+            scheme not in {"http", "https"}
+            or not parsed.hostname
+            or not parsed.hostname.isascii()
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in {None, 80, 443}
+        ):
             return False
         host = parsed.hostname.lower()
         if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
@@ -179,14 +297,7 @@ def is_public_http_url(value: str) -> bool:
             address = ipaddress.ip_address(host)
         except ValueError:
             return True
-        return not (
-            address.is_private
-            or address.is_loopback
-            or address.is_link_local
-            or address.is_multicast
-            or address.is_reserved
-            or address.is_unspecified
-        )
+        return address.is_global
     except (TypeError, ValueError):
         return False
 
@@ -247,13 +358,224 @@ def resource_directory_urls(readme: str) -> list[str]:
 
 
 def changed_line_count(base: str, candidate: str) -> int:
-    import difflib
-
     count = 0
     for line in difflib.ndiff(base.splitlines(), candidate.splitlines()):
         if line.startswith(("+ ", "- ")):
             count += 1
     return count
+
+
+def added_lines(base: str, candidate: str) -> str:
+    return "\n".join(
+        line[2:]
+        for line in difflib.ndiff(base.splitlines(), candidate.splitlines())
+        if line.startswith("+ ")
+    )
+
+
+class ResourceHTMLParser(HTMLParser):
+    """Extract bounded display metadata without preserving executable markup."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title_parts: list[str] = []
+        self.description = ""
+        self.text_parts: list[str] = []
+        self._title_depth = 0
+        self._ignored_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lowered = tag.lower()
+        if lowered in {"script", "style", "template", "noscript", "svg", "form"}:
+            self._ignored_depth += 1
+        if lowered == "title":
+            self._title_depth += 1
+        if lowered == "meta" and not self.description:
+            attributes = {key.lower(): value or "" for key, value in attrs}
+            name = (attributes.get("name") or attributes.get("property")).lower()
+            if name in {"description", "og:description", "twitter:description"}:
+                self.description = safe_inline_text(attributes.get("content"), 500)
+
+    def handle_endtag(self, tag: str) -> None:
+        lowered = tag.lower()
+        if lowered == "title" and self._title_depth:
+            self._title_depth -= 1
+        if (
+            lowered in {"script", "style", "template", "noscript", "svg", "form"}
+            and self._ignored_depth
+        ):
+            self._ignored_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._ignored_depth:
+            return
+        cleaned = safe_inline_text(data, 1_000)
+        if not cleaned:
+            return
+        if self._title_depth:
+            self.title_parts.append(cleaned)
+        if sum(len(part) for part in self.text_parts) < 2_000:
+            self.text_parts.append(cleaned)
+
+
+def public_addresses(host: str, port: int) -> list[str]:
+    try:
+        records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise CuratorError("Resource hostname did not resolve") from exc
+    addresses = sorted({record[4][0] for record in records})
+    if not addresses:
+        raise CuratorError("Resource hostname did not resolve")
+    for address in addresses:
+        parsed = ipaddress.ip_address(address)
+        if not parsed.is_global:
+            raise CuratorError("Resource hostname resolves to a non-public address")
+    return addresses
+
+
+def curl_fetch_once(url: str) -> tuple[int, dict[str, str], bytes]:
+    parsed = parse.urlsplit(url)
+    if not is_public_http_url(url) or not parsed.hostname:
+        raise CuratorError("Resource URL is not safe for inspection")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    address = public_addresses(parsed.hostname, port)[0]
+    pinned_address = f"[{address}]" if ":" in address else address
+    with tempfile.TemporaryDirectory(prefix="kais-curator-fetch-") as temp_name:
+        temp = Path(temp_name)
+        headers_path = temp / "headers"
+        body_path = temp / "body"
+        completed = subprocess.run(
+            [
+                "/usr/bin/curl",
+                "--disable",
+                "--silent",
+                "--show-error",
+                "--noproxy",
+                "*",
+                "--proto",
+                "=http,https",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "15",
+                "--max-filesize",
+                str(MAX_RESOURCE_BYTES),
+                "--user-agent",
+                "KaisLearningCurator/1.0 (+https://github.com/kaisdewani/kais-learning-resources)",
+                "--header",
+                "Accept: text/html,text/plain,application/xhtml+xml;q=0.9,*/*;q=0.1",
+                "--resolve",
+                f"{parsed.hostname}:{port}:{pinned_address}",
+                "--dump-header",
+                str(headers_path),
+                "--output",
+                str(body_path),
+                url,
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            message = sanitize_text(completed.stderr.decode("utf-8", "replace"), 500)
+            raise CuratorError(f"Resource inspection failed: {message}")
+        body = body_path.read_bytes()
+        if len(body) > MAX_RESOURCE_BYTES:
+            raise CuratorError("Resource exceeds the inspection size limit")
+        header_text = headers_path.read_text(encoding="iso-8859-1")
+    blocks = [block for block in re.split(r"\r?\n\r?\n", header_text) if block]
+    final_block = blocks[-1] if blocks else ""
+    lines = final_block.splitlines()
+    status_match = re.match(r"HTTP/\S+\s+(\d{3})", lines[0] if lines else "")
+    if not status_match:
+        raise CuratorError("Resource returned an invalid HTTP response")
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+    return int(status_match.group(1)), headers, body
+
+
+def inspect_resource(url: str) -> dict[str, Any]:
+    current = url
+    redirect_chain: list[str] = []
+    for _ in range(MAX_RESOURCE_REDIRECTS + 1):
+        status, headers, body = curl_fetch_once(current)
+        if status in {301, 302, 303, 307, 308}:
+            location = headers.get("location")
+            if not location:
+                raise CuratorError("Resource redirect omitted its destination")
+            next_url = parse.urljoin(current, location)
+            if not is_public_http_url(next_url):
+                raise CuratorError("Resource redirects to a non-public destination")
+            if (
+                parse.urlsplit(current).scheme.lower() == "https"
+                and parse.urlsplit(next_url).scheme.lower() != "https"
+            ):
+                raise CuratorError("Resource redirect attempts an HTTPS downgrade")
+            redirect_chain.append(next_url)
+            current = next_url
+            continue
+        if status < 200 or status >= 300:
+            raise CuratorError(f"Resource returned HTTP {status}")
+        content_type = headers.get("content-type", "").split(";", 1)[0].lower()
+        if content_type not in {"text/html", "text/plain", "application/xhtml+xml"}:
+            return {
+                "status": "unsupported_content",
+                "requested_url": url,
+                "final_url": current,
+                "http_status": status,
+                "content_type": content_type or "unknown",
+                "redirect_chain": redirect_chain,
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "prompt_injection_signals": [],
+                "title": "",
+                "description": "",
+                "untrusted_excerpt": "",
+            }
+        decoded = body.decode("utf-8", "replace")
+        signals = detect_prompt_injection(decoded)
+        if content_type in {"text/html", "application/xhtml+xml"}:
+            parser = ResourceHTMLParser()
+            parser.feed(decoded)
+            title = safe_inline_text(" ".join(parser.title_parts), 300)
+            description = parser.description
+            excerpt = safe_inline_text(" ".join(parser.text_parts), 1_200)
+        else:
+            title = ""
+            description = ""
+            excerpt = safe_inline_text(decoded, 1_200)
+        return {
+            "status": "verified",
+            "requested_url": url,
+            "final_url": current,
+            "http_status": status,
+            "content_type": content_type,
+            "redirect_chain": redirect_chain,
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "prompt_injection_signals": signals,
+            "title": title,
+            "description": description,
+            "untrusted_excerpt": excerpt,
+        }
+    raise CuratorError("Resource exceeded the redirect limit")
+
+
+def inspect_candidate_urls(urls: list[str]) -> list[dict[str, Any]]:
+    inspections: list[dict[str, Any]] = []
+    for url in urls[:MAX_RESOURCE_URLS]:
+        try:
+            inspections.append(inspect_resource(url))
+        except CuratorError as exc:
+            inspections.append(
+                {
+                    "status": "failed",
+                    "requested_url": url,
+                    "error": sanitize_text(exc, 500),
+                    "prompt_injection_signals": [],
+                }
+            )
+    return inspections
 
 
 def validate_readme(
@@ -266,6 +588,12 @@ def validate_readme(
     placement_type: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
+    added_content_signals = detect_prompt_injection(added_lines(base, candidate))
+    if added_content_signals:
+        errors.append(
+            "README additions contain prompt-injection indicators: "
+            + ", ".join(added_content_signals)
+        )
     headings = {
         match.group(1).strip().lower()
         for match in re.finditer(r"^#{1,6}\s+(.+?)\s*$", candidate, re.MULTILINE)
@@ -615,8 +943,11 @@ class GitHubClient:
         base_readme, base_blob_sha, base_commit_sha = self.main_readme()
         items: list[dict[str, Any]] = []
         for issue in self.issues():
-            title = sanitize_text(issue.get("title"), 300)
-            body = sanitize_text(issue.get("body"), MAX_BODY_CHARS)
+            raw_title = issue.get("title")
+            raw_body = issue.get("body")
+            title = sanitize_text(raw_title, 300)
+            body = sanitize_text(raw_body, MAX_BODY_CHARS)
+            input_signals = merged_injection_signals(raw_title, raw_body)
             revision = sha256_text(
                 "\n".join([str(issue.get("updated_at", "")), title, body])
             )
@@ -634,6 +965,8 @@ class GitHubClient:
                     "title": title,
                     "body": body,
                     "candidate_urls": extract_urls(f"{title}\n{body}"),
+                    "prompt_injection_signals": input_signals,
+                    "boundary_signals": [],
                     "base_readme_sha": base_blob_sha,
                     "base_commit_sha": base_commit_sha,
                     "changed_files": [],
@@ -647,25 +980,64 @@ class GitHubClient:
             ).startswith(AUTOMATION_BRANCH_PREFIX):
                 continue
             files = self.pull_files(number)
-            title = sanitize_text(full.get("title"), 300)
-            body = sanitize_text(full.get("body"), MAX_BODY_CHARS)
+            raw_title = full.get("title")
+            raw_body = full.get("body")
+            title = sanitize_text(raw_title, 300)
+            body = sanitize_text(raw_body, MAX_BODY_CHARS)
             patches = []
+            raw_patches: list[str] = []
+            raw_filenames: list[str] = []
+            patch_chars = 0
+            boundary_signals: set[str] = set()
             for file in files:
+                raw_patch = str(file.get("patch") or "")
+                raw_filename = str(file.get("filename") or "")
+                remaining = max(0, MAX_TOTAL_PATCH_CHARS - patch_chars)
+                bounded_patch = raw_patch[:remaining]
+                patch_chars += len(bounded_patch)
+                if len(raw_patch) > remaining:
+                    boundary_signals.add("oversized_pr_patch")
+                raw_patches.append(bounded_patch)
+                raw_filenames.append(raw_filename)
                 patches.append(
                     {
-                        "filename": sanitize_text(file.get("filename"), 500),
+                        "filename": sanitize_text(raw_filename, 500),
                         "status": file.get("status"),
                         "additions": file.get("additions", 0),
                         "deletions": file.get("deletions", 0),
-                        "patch": sanitize_text(file.get("patch"), MAX_PATCH_CHARS),
+                        "patch": sanitize_text(
+                            bounded_patch,
+                            min(MAX_PATCH_CHARS, remaining),
+                        ),
                     }
                 )
+            if (
+                int(full["changed_files"]) != len(files)
+                or len(files) != 1
+                or raw_filenames != ["README.md"]
+            ):
+                boundary_signals.add("non_readme_pr_changes")
+            input_signals = merged_injection_signals(
+                raw_title, raw_body, *raw_filenames, *raw_patches
+            )
+            revision = sha256_text(
+                json.dumps(
+                    {
+                        "head_sha": full["head"]["sha"],
+                        "updated_at": full["updated_at"],
+                        "title": title,
+                        "body": body,
+                        "files": patches,
+                    },
+                    sort_keys=True,
+                )
+            )
             items.append(
                 {
                     "schema_version": 1,
                     "source_type": "pr",
                     "number": number,
-                    "revision": full["head"]["sha"],
+                    "revision": revision,
                     "source_url": full["html_url"],
                     "created_at": full["created_at"],
                     "updated_at": full["updated_at"],
@@ -676,6 +1048,8 @@ class GitHubClient:
                     "candidate_urls": extract_urls(
                         f"{title}\n{body}\n" + "\n".join(p["patch"] for p in patches)
                     ),
+                    "prompt_injection_signals": input_signals,
+                    "boundary_signals": sorted(boundary_signals),
                     "base_readme_sha": base_blob_sha,
                     "base_commit_sha": base_commit_sha,
                     "head_repository": full["head"]["repo"]["full_name"],
@@ -837,6 +1211,21 @@ class GitHubClient:
             normalize_url(url) for url in resource_directory_urls(main_readme)
         }:
             raise CuratorError("Resource became a duplicate after review")
+        if source_item is not None:
+            reviewed_inspection = resource_inspection(source_item, resource_url)
+            if (
+                reviewed_inspection is None
+                or reviewed_inspection.get("status") != "verified"
+                or not reviewed_inspection.get("sha256")
+            ):
+                raise CuratorError("Reviewed resource inspection is unavailable")
+            live_inspection = inspect_resource(resource_url)
+            if live_inspection.get("status") != "verified" or live_inspection.get(
+                "prompt_injection_signals"
+            ):
+                raise CuratorError("Resource no longer passes security inspection")
+            if live_inspection.get("sha256") != reviewed_inspection.get("sha256"):
+                raise CuratorError("Resource content changed after review; run Recheck")
 
         run_command(
             [
@@ -975,6 +1364,7 @@ def validate_factual(document: dict[str, Any], item: dict[str, Any]) -> None:
         "relevance",
         "evidence",
         "safety_notes",
+        "prompt_injection_assessment",
     }
     missing = sorted(required - document.keys())
     if missing:
@@ -987,12 +1377,53 @@ def validate_factual(document: dict[str, Any], item: dict[str, Any]) -> None:
     review_verdict(document, {"accept", "needs_information", "duplicate", "reject"})
     if not isinstance(document["evidence"], list) or len(document["evidence"]) > 10:
         raise CuratorError("Factual evidence must be a list with at most ten entries")
+    if document["prompt_injection_assessment"] not in {
+        "none_detected",
+        "detected_manual_review",
+        "inspection_unavailable",
+    }:
+        raise CuratorError("Invalid prompt_injection_assessment")
     if document["verdict"] == "accept":
         if not is_public_http_url(str(document["resource_url"])):
             raise CuratorError("Accepted resource URL is not a public HTTP(S) URL")
         candidates = {normalize_url(url) for url in item["candidate_urls"]}
         if normalize_url(str(document["resource_url"])) not in candidates:
             raise CuratorError("Accepted resource URL must come from the issue or PR")
+
+
+def resource_inspection(
+    item: dict[str, Any], resource_url: str
+) -> dict[str, Any] | None:
+    try:
+        normalized = normalize_url(resource_url)
+    except (TypeError, ValueError):
+        return None
+    for inspection in item.get("resource_inspections", []):
+        requested = str(inspection.get("requested_url", ""))
+        try:
+            if requested and normalize_url(requested) == normalized:
+                return inspection
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def deterministic_review_override(
+    item: dict[str, Any], factual: dict[str, Any]
+) -> tuple[str | None, list[str]]:
+    input_signals = [str(signal) for signal in item.get("prompt_injection_signals", [])]
+    boundary_signals = [str(signal) for signal in item.get("boundary_signals", [])]
+    if input_signals or boundary_signals:
+        return "manual_review", sorted(set(input_signals + boundary_signals))
+    inspection = resource_inspection(item, str(factual.get("resource_url", "")))
+    if inspection is None or inspection.get("status") != "verified":
+        return "needs_information", ["resource_inspection_unavailable"]
+    resource_signals = [
+        str(signal) for signal in inspection.get("prompt_injection_signals", [])
+    ]
+    if resource_signals:
+        return "manual_review", resource_signals
+    return None, []
 
 
 def validate_editorial(document: dict[str, Any], item: dict[str, Any]) -> None:
@@ -1071,6 +1502,16 @@ def render_telegram_message(
         if status == "recommended" and pr_number
         else labels[status].title()
     )
+    _, risk_signals = deterministic_review_override(item, factual)
+    injection_screen = (
+        "⚠️ indicators detected (" + ", ".join(risk_signals) + "); approval disabled"
+        if risk_signals and risk_signals != ["resource_inspection_unavailable"]
+        else (
+            "⚠️ resource inspection unavailable"
+            if risk_signals
+            else "✅ no deterministic indicators"
+        )
+    )
     return "\n".join(
         [
             f"📚 <b>Contribution #{item['number']} — {labels[status]}</b>",
@@ -1089,6 +1530,7 @@ def render_telegram_message(
             "",
             f"<b>Round 1:</b> {'✅' if factual.get('verdict') == 'accept' else '⚠️'} factual verification",
             f"<b>Round 2:</b> {'✅' if editorial.get('verdict') == 'accept' else '⚠️'} editorial integration",
+            f"<b>Security screening:</b> {injection_screen}",
             "",
             f"<b>Recommendation:</b> {html.escape(recommendation)}",
         ]
@@ -1111,6 +1553,29 @@ def read_json(path: Path) -> dict[str, Any]:
     return payload
 
 
+def expected_review_paths(item: dict[str, Any]) -> dict[str, Path]:
+    work = (
+        local_work_dir()
+        / f"{item['source_type']}-{item['number']}-{item['revision'][:12]}"
+    ).resolve()
+    return {
+        "item": work / "item.json",
+        "base_readme": work / "base_readme.md",
+        "candidate_readme": work / "candidate_readme.md",
+        "factual": work / "factual_review.json",
+        "editorial": work / "editorial_review.json",
+    }
+
+
+def assert_review_paths(args: argparse.Namespace, item: dict[str, Any]) -> None:
+    expected = expected_review_paths(item)
+    for argument, path in expected.items():
+        if Path(getattr(args, argument)).resolve() != path:
+            raise CuratorError(
+                "Review files do not match the canonical leased workspace"
+            )
+
+
 @contextlib.contextmanager
 def process_lock() -> Iterable[None]:
     ensure_runtime_dirs()
@@ -1124,6 +1589,7 @@ def process_lock() -> Iterable[None]:
 
 
 def command_next(args: argparse.Namespace) -> int:
+    assert_repository_clean()
     github = GitHubClient(args.repository)
     store = StateStore()
     try:
@@ -1140,6 +1606,16 @@ def command_next(args: argparse.Namespace) -> int:
                 print(json.dumps({"pending": False}))
                 return 0
             item = items[0]
+            if len(item["candidate_urls"]) > MAX_RESOURCE_URLS:
+                item["boundary_signals"] = sorted(
+                    set(item.get("boundary_signals", [])) | {"excessive_resource_urls"}
+                )
+            if item.get("prompt_injection_signals") or item.get("boundary_signals"):
+                item["resource_inspections"] = []
+            else:
+                item["resource_inspections"] = inspect_candidate_urls(
+                    item["candidate_urls"]
+                )
             store.lease(item)
             work = (
                 local_work_dir()
@@ -1195,6 +1671,7 @@ def factual_template(item: dict[str, Any]) -> dict[str, Any]:
         "relevance": "",
         "evidence": [],
         "safety_notes": "",
+        "prompt_injection_assessment": "inspection_unavailable",
     }
 
 
@@ -1250,35 +1727,65 @@ def make_keyboard(
 
 
 def command_finalize(args: argparse.Namespace) -> int:
+    assert_repository_clean()
     with process_lock():
         return _command_finalize(args)
 
 
 def _command_finalize(args: argparse.Namespace) -> int:
-    item = read_json(Path(args.item))
-    factual = read_json(Path(args.factual))
-    editorial = read_json(Path(args.editorial))
-    validate_factual(factual, item)
-    validate_editorial(editorial, item)
-    status = reconcile(factual, editorial)
-    github = GitHubClient(args.repository)
+    submitted_item = read_json(Path(args.item))
     store = StateStore()
+    item = submitted_item
+    queue_on_error = False
     try:
+        row = store.review(
+            str(submitted_item.get("source_type")),
+            int(submitted_item.get("number", 0)),
+        )
+        if (
+            row is None
+            or row["status"] != "reviewing"
+            or row["revision"] != submitted_item.get("revision")
+            or not row["item_json"]
+        ):
+            raise CuratorError("Review does not match an active canonical lease")
+        item = json.loads(row["item_json"])
+        queue_on_error = True
+        if submitted_item != item:
+            raise CuratorError("Canonical review item was modified")
+        assert_review_paths(args, item)
+
+        factual = read_json(Path(args.factual))
+        editorial = read_json(Path(args.editorial))
+        validate_factual(factual, item)
+        validate_editorial(editorial, item)
+        status = reconcile(factual, editorial)
+        if status == "recommended":
+            override, _ = deterministic_review_override(item, factual)
+            if override:
+                status = override
+
+        github = GitHubClient(args.repository)
         current = github.current_item(item["source_type"], int(item["number"]))
         if current is None or current["revision"] != item["revision"]:
             raise CuratorError("Source changed during review; run Recheck")
         if current["base_readme_sha"] != item["base_readme_sha"]:
             raise CuratorError("main README changed during review; run Recheck")
+        live_base, live_base_sha, _ = github.main_readme()
+        if live_base_sha != item["base_readme_sha"]:
+            raise CuratorError("main README changed during review; run Recheck")
+        submitted_base = Path(args.base_readme).read_text(encoding="utf-8")
+        if submitted_base != live_base:
+            raise CuratorError("Canonical base README was modified")
 
         pr_number: int | None = None
         pr_head_sha: str | None = None
         pr_url: str | None = None
         candidate_path = Path(args.candidate_readme)
         if status == "recommended":
-            base = Path(args.base_readme).read_text(encoding="utf-8")
             candidate = candidate_path.read_text(encoding="utf-8")
             errors = validate_readme(
-                base,
+                live_base,
                 candidate,
                 author=item["author"],
                 source_url=item["source_url"],
@@ -1346,7 +1853,8 @@ def _command_finalize(args: argparse.Namespace) -> int:
         print(json.dumps({"status": status, "telegram_message_id": sent["message_id"]}))
         return 0
     except Exception:
-        store.queue_recheck(item["source_type"], int(item["number"]))
+        if queue_on_error:
+            store.queue_recheck(item["source_type"], int(item["number"]))
         raise
     finally:
         store.close()
@@ -1446,14 +1954,14 @@ def command_install_listener(_: argparse.Namespace) -> int:
         telegram_runtime(store)
     finally:
         store.close()
-    script = Path(__file__).resolve()
+    launcher = project_root() / ".codex" / "run_curator.py"
     plist_path = launch_agent_path()
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "Label": "com.kais-learning-resources.curator",
         "ProgramArguments": [
             "/opt/homebrew/bin/python3",
-            str(script),
+            str(launcher),
             "telegram-listen",
         ],
         "RunAtLoad": True,
@@ -1638,6 +2146,7 @@ def handle_callback(
         return
     factual = json.loads(review["factual_json"])
     editorial = json.loads(review["editorial_json"])
+    reviewed_item = json.loads(review["item_json"])
     source_item = github.current_item(record["source_type"], int(record["number"]))
     if source_item is None or source_item["revision"] != record["revision"]:
         store.queue_recheck(record["source_type"], int(record["number"]))
@@ -1648,11 +2157,12 @@ def handle_callback(
         )
         return
     try:
+        assert_repository_clean()
         merge_sha = github.merge_reviewed_pr(
             int(record["pr_number"]),
             str(record["pr_head_sha"]),
             str(factual["resource_url"]),
-            source_item,
+            reviewed_item,
             str(editorial["placement_type"]),
         )
     except CuratorError as exc:
