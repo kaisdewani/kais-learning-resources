@@ -303,6 +303,41 @@ class SanitizationTests(unittest.TestCase):
         with self.assertRaisesRegex(curator.CuratorError, "curation is disabled"):
             curator.assert_repository_clean()
 
+    def test_sensitive_runtime_paths_are_rejected_from_git(self) -> None:
+        blocked = curator.sensitive_tracked_paths(
+            [
+                ".curation/work/issue-1/item.json",
+                ".env",
+                ".env.local",
+                "state.sqlite3-wal",
+                "curator.log.1",
+                "telegram-config.json",
+                ".env.example",
+                "scripts/community_curator.py",
+            ]
+        )
+        self.assertEqual(
+            blocked,
+            [
+                ".curation/work/issue-1/item.json",
+                ".env",
+                ".env.local",
+                "curator.log.1",
+                "state.sqlite3-wal",
+                "telegram-config.json",
+            ],
+        )
+
+    @mock.patch.object(curator, "run_command")
+    def test_tracked_runtime_data_fails_closed(self, run: mock.Mock) -> None:
+        run.return_value = SimpleNamespace(
+            returncode=0,
+            stdout="README.md\0.curation/work/issue-1/item.json\0",
+            stderr="",
+        )
+        with self.assertRaisesRegex(curator.CuratorError, "runtime data is tracked"):
+            curator.assert_no_sensitive_files_tracked()
+
 
 class ProtectedLauncherTests(unittest.TestCase):
     def test_modified_curator_is_refused_before_execution(self) -> None:

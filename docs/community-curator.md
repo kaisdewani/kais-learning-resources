@@ -13,6 +13,8 @@ The curator turns public resource suggestions into reviewed, attributed README c
 
 The bot token is stored in macOS Keychain under service `kais-learning-curator` and account `telegram-bot-token`. Review state and one-time callback nonces live in `~/Library/Application Support/Kais Learning Curator/state.sqlite3`.
 
+No submission content or machine-specific curator state belongs in Git. `.gitignore` excludes `.curation/`, environment files, SQLite state and journals, local logs, and Telegram configuration exports. `audit-tracked-data` runs in CI and before every curation mutation; it fails closed if one of those paths is ever tracked.
+
 ## Prompt-injection boundary
 
 Issue text, PR text and patches, linked-page metadata, and extracted page text are always untrusted. Before Codex sees them, the helper removes control, bidirectional, and zero-width characters; detects hidden HTML, role impersonation, instruction overrides, credential requests, tool directives, encoded payloads, and approval bypass language; and labels resource excerpts as tainted evidence.
@@ -50,6 +52,7 @@ Keep the Mac powered on, the external volume mounted, and Codex running. Missed 
 
 ```shell
 python3 -m unittest discover -s tests -v
+python3 .codex/run_curator.py audit-tracked-data
 python3 .codex/run_curator.py validate-readme --base README.md --candidate README.md
 python3 .codex/run_curator.py doctor
 ```

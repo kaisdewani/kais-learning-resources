@@ -203,6 +203,37 @@ def assert_repository_clean() -> None:
             "Repository has changes outside the ignored review workspace; "
             "curation is disabled until the checkout is clean"
         )
+    assert_no_sensitive_files_tracked()
+
+
+def sensitive_tracked_paths(paths: Iterable[str]) -> list[str]:
+    blocked: list[str] = []
+    for value in paths:
+        path = Path(value)
+        name = path.name.lower()
+        normalized = value.replace("\\", "/")
+        if (
+            normalized.startswith(".curation/")
+            or ((name == ".env" or name.startswith(".env.")) and name != ".env.example")
+            or name.endswith((".sqlite3", ".sqlite3-shm", ".sqlite3-wal"))
+            or name.startswith("curator.log")
+            or name == "telegram-config.json"
+        ):
+            blocked.append(value)
+    return sorted(blocked)
+
+
+def assert_no_sensitive_files_tracked() -> None:
+    completed = run_command(["git", "ls-files", "-z"], check=False)
+    if completed.returncode != 0:
+        raise CuratorError("Could not audit tracked runtime data")
+    blocked = sensitive_tracked_paths(
+        path for path in completed.stdout.split("\0") if path
+    )
+    if blocked:
+        raise CuratorError(
+            "Sensitive or runtime data is tracked by Git: " + ", ".join(blocked)
+        )
 
 
 def sanitize_text(value: Any, limit: int) -> str:
@@ -1879,6 +1910,12 @@ def command_validate_readme(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_audit_tracked_data(_: argparse.Namespace) -> int:
+    assert_no_sensitive_files_tracked()
+    print("Tracked-data audit passed")
+    return 0
+
+
 def command_configure_telegram(_: argparse.Namespace) -> int:
     configure_logging()
     print("macOS Keychain will securely prompt for the Telegram bot token.")
@@ -2279,6 +2316,12 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--resource-url")
     validate.add_argument("--placement-type", choices=["existing_topic", "new_topic"])
     validate.set_defaults(func=command_validate_readme)
+
+    audit = subparsers.add_parser(
+        "audit-tracked-data",
+        help="Reject tracked curator runtime, credential, or review data",
+    )
+    audit.set_defaults(func=command_audit_tracked_data)
 
     configure = subparsers.add_parser(
         "configure-telegram", help="Securely pair one private Telegram chat"

@@ -31,6 +31,9 @@ jobs:
       - name: Run curator tests
         run: python3 -m unittest discover -s tests -v
 
+      - name: Reject tracked runtime or credential data
+        run: python3 .codex/run_curator.py audit-tracked-data
+
       - name: Validate README structure
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
